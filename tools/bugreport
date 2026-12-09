@@ -1,0 +1,448 @@
+#!/usr/bin/env python3
+"""bugreport: CLI for a coding agent (or a person) to work with the Bug Report queue in an S3-compatible bucket.
+
+Python 3.9+ standard library only. Configuration (highest priority first):
+  1. environment variables BUGREPORT_ACCOUNT_ID, BUGREPORT_BUCKET, BUGREPORT_ACCESS_KEY_ID,
+     BUGREPORT_SECRET_ACCESS_KEY, BUGREPORT_ENDPOINT (optional)
+  2. file ~/.config/bugreport/config.json with the same fields in snake_case
+     {"account_id": "...", "bucket": "...", "access_key_id": "...", "secret_access_key": "..."}
+
+All commands print JSON (except `list` without --json, and `download`). Secrets are never printed.
+"""
+import argparse, base64, datetime as dt, hashlib, hmac, json, os, re, subprocess, sys
+import urllib.error, urllib.parse, urllib.request
+import xml.etree.ElementTree as ET
+
+STATUSES = ["pending", "processing", "processed", "needs_review", "error"]
+STALE_PROCESSING = dt.timedelta(hours=1)
+VIRTUAL_HOSTS = {"t3.storage.dev", "fly.storage.tigris.dev"}
+
+
+# ---------- config ----------
+def load_config():
+    cfg = {}
+    path = os.path.expanduser("~/.config/bugreport/config.json")
+    if os.path.exists(path):
+        with open(path) as f:
+            cfg = json.load(f)
+    env = {
+        "account_id": "BUGREPORT_ACCOUNT_ID", "bucket": "BUGREPORT_BUCKET",
+        "access_key_id": "BUGREPORT_ACCESS_KEY_ID", "secret_access_key": "BUGREPORT_SECRET_ACCESS_KEY",
+        "endpoint": "BUGREPORT_ENDPOINT",
+    }
+    for k, e in env.items():
+        if os.environ.get(e):
+            cfg[k] = os.environ[e]
+    missing = [k for k in ("bucket", "access_key_id", "secret_access_key") if not cfg.get(k)]
+    if missing or not (cfg.get("endpoint") or cfg.get("account_id")):
+        die("The storage connection is not configured. Missing: " + ", ".join(missing + ([] if cfg.get("endpoint") or cfg.get("account_id") else ["account_id|endpoint"]))
+            + ". See AGENTS.md, section Setup.")
+    if not cfg.get("endpoint"):
+        cfg["endpoint"] = f"https://{cfg['account_id']}.r2.cloudflarestorage.com"
+    if not cfg["endpoint"].startswith("http"):
+        cfg["endpoint"] = "https://" + cfg["endpoint"]
+    return cfg
+
+
+def die(msg, code=1):
+    print(f"bugreport: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+# ---------- SigV4 ----------
+def _enc(s, keep_slash=False):
+    return urllib.parse.quote(s, safe="/-_.~" if keep_slash else "-_.~")
+
+
+def sign(method, url, headers, payload_hash, access, secret, region="auto", service="s3", now=None):
+    now = now or dt.datetime.now(dt.timezone.utc)
+    amz = now.strftime("%Y%m%dT%H%M%SZ")
+    stamp = amz[:8]
+    u = urllib.parse.urlsplit(url)
+    h = {k.lower(): v.strip() for k, v in headers.items()}
+    h["host"] = u.netloc
+    h["x-amz-date"] = amz
+    h["x-amz-content-sha256"] = payload_hash
+    names = sorted(h)
+    canon_headers = "".join(f"{k}:{h[k]}\n" for k in names)
+    signed = ";".join(names)
+    pairs = sorted((p.split("=", 1) + [""])[:2] for p in u.query.split("&") if p)
+    query = "&".join(f"{k}={v}" for k, v in pairs)
+    canon = "\n".join([method, u.path or "/", query, canon_headers, signed, payload_hash])
+    scope = f"{stamp}/{region}/{service}/aws4_request"
+    to_sign = "\n".join(["AWS4-HMAC-SHA256", amz, scope, hashlib.sha256(canon.encode()).hexdigest()])
+
+    def mac(key, msg):
+        return hmac.new(key, msg.encode(), hashlib.sha256).digest()
+
+    k = mac(mac(mac(mac(("AWS4" + secret).encode(), stamp), region), service), "aws4_request")
+    sig = hmac.new(k, to_sign.encode(), hashlib.sha256).hexdigest()
+    h["authorization"] = f"AWS4-HMAC-SHA256 Credential={access}/{scope}, SignedHeaders={signed}, Signature={sig}"
+    return h
+
+
+class R2:
+    def __init__(self, cfg):
+        self.cfg = cfg
+
+    def _url(self, key=None, query=()):
+        base = self.cfg["endpoint"].rstrip("/")
+        u = urllib.parse.urlsplit(base)
+        if u.hostname in VIRTUAL_HOSTS:  # Tigris: bucket as a subdomain
+            base = f"{u.scheme}://{self.cfg['bucket']}.{u.netloc}"
+            if key is None:
+                base += "/"
+        else:
+            base += "/" + _enc(self.cfg["bucket"])
+        if key is not None:
+            base += "/" + _enc(key, keep_slash=True)
+        if query:
+            base += "?" + "&".join(f"{_enc(k)}={_enc(v)}" for k, v in query)
+        return base
+
+    def _req(self, method, key=None, query=(), body=None, ctype=None):
+        url = self._url(key, query)
+        body = body or b""
+        headers = {"content-type": ctype} if ctype else {}
+        signed = sign(method, url, headers, hashlib.sha256(body).hexdigest(),
+                      self.cfg["access_key_id"], self.cfg["secret_access_key"])
+        signed.pop("host")
+        req = urllib.request.Request(url, data=body if method == "PUT" else None, method=method, headers=signed)
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return r.read()
+        except urllib.error.HTTPError as e:
+            text = e.read().decode("utf-8", "replace")
+            msg = text.split("<Message>")[1].split("</Message>")[0] if "<Message>" in text else text[:200]
+            raise RuntimeError(f"R2 HTTP {e.code}: {msg}")
+        except urllib.error.URLError as e:
+            raise RuntimeError(f"No connection to storage: {e.reason}")
+
+    def get(self, key): return self._req("GET", key)
+    def put(self, key, data, ctype): self._req("PUT", key, body=data, ctype=ctype)
+
+    def list(self, prefix, delimiter=None):
+        keys, prefixes, token = [], [], None
+        while True:
+            q = [("list-type", "2"), ("prefix", prefix)]
+            if delimiter: q.append(("delimiter", delimiter))
+            if token: q.append(("continuation-token", token))
+            root = ET.fromstring(self._req("GET", query=q))
+            ns = {"s": root.tag.split("}")[0].strip("{")} if "}" in root.tag else {}
+            p = "s:" if ns else ""
+            keys += [e.text for e in root.findall(f"{p}Contents/{p}Key", ns)]
+            prefixes += [e.text for e in root.findall(f"{p}CommonPrefixes/{p}Prefix", ns)]
+            trunc = root.find(f"{p}IsTruncated", ns)
+            if trunc is not None and trunc.text == "true":
+                token = root.find(f"{p}NextContinuationToken", ns).text
+            else:
+                return keys, prefixes
+
+
+# ---------- reports ----------
+def now_iso():
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_iso(s):
+    return dt.datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+
+
+def report_key(rid): return f"reports/{rid}/report.json"
+
+
+def load_report(r2, rid):
+    try:
+        return json.loads(r2.get(report_key(rid)))
+    except RuntimeError as e:
+        die(f"report {rid} not found or not accessible: {e}")
+
+
+def save_report(r2, rep):
+    r2.put(report_key(rep["id"]), json.dumps(rep, ensure_ascii=False, indent=2, sort_keys=True).encode(),
+           "application/json")
+
+
+def all_reports(r2):
+    _, prefixes = r2.list("reports/", "/")
+    out = []
+    for p in prefixes:
+        try:
+            out.append(json.loads(r2.get(p + "report.json")))
+        except Exception:
+            pass  # report.json is not written yet (upload unfinished): the report is not published yet
+    return sorted(out, key=lambda r: r["created_at"])
+
+
+def short(rep):
+    return {
+        "id": rep["id"], "created_at": rep["created_at"], "status": rep["status"],
+        "text": rep.get("text", ""), "app": rep.get("source_app", {}).get("name") or rep.get("source_app", {}).get("bundle_id"),
+        "detection": rep.get("source_app", {}).get("detection"), "repository": rep.get("repository"),
+        "issues": [i["url"] for i in rep.get("issues", [])],
+        **({"closed_at": rep["closed_at"]} if rep.get("closed_at") else {}),
+    }
+
+
+def out(obj):
+    print(json.dumps(obj, ensure_ascii=False, indent=2))
+
+
+def cmd_list(r2, a):
+    reps = all_reports(r2)
+    if not a.all:
+        wanted = set(a.status or ["pending"])
+        stale = lambda r: r["status"] == "processing" and "pending" in wanted and \
+            dt.datetime.now(dt.timezone.utc) - parse_iso(r.get("claimed_at", r["created_at"])) > STALE_PROCESSING
+        reps = [r for r in reps if r["status"] in wanted or stale(r)]
+    if a.json:
+        out([short(r) for r in reps])
+    else:
+        for r in reps:
+            s = short(r)
+            print(f"{s['id']}  {s['created_at']}  {s['status']:<12} {s['app'] or '-':<20} {s['repository'] or '-':<24} {s['text'][:60]!r}")
+        if not reps:
+            print("(no reports)")
+
+
+def cmd_show(r2, a): out(load_report(r2, a.id))
+
+
+def cmd_download(r2, a):
+    rep = load_report(r2, a.id)
+    d = os.path.join(a.dir or "bugreports", rep["id"])
+    os.makedirs(d, exist_ok=True)
+
+    def fetch(name):
+        path = os.path.join(d, os.path.basename(name))
+        with open(path, "wb") as f:
+            f.write(r2.get(f"reports/{rep['id']}/{name}"))
+        return os.path.abspath(path)
+
+    def fetch_image(image):
+        paths = {"screenshot": fetch(image["screenshot"])}
+        if image.get("original_screenshot"):  # the user drew on it: the image without marks is next to it
+            paths["original"] = fetch(image["original_screenshot"])
+        return paths
+
+    first = fetch_image(rep)
+    with open(os.path.join(d, "report.json"), "w") as f:
+        json.dump(rep, f, ensure_ascii=False, indent=2)
+    result = {"id": rep["id"], **first,
+              "report": os.path.abspath(os.path.join(d, "report.json")), "text": rep.get("text", "")}
+    if rep.get("extra_screenshots"):  # second and later images, in order
+        result["extra"] = [fetch_image(i) for i in rep["extra_screenshots"]]
+    out(result)
+
+
+def cmd_claim(r2, a):
+    rep = load_report(r2, a.id)
+    if rep["status"] == "processing" and not a.force:
+        age = dt.datetime.now(dt.timezone.utc) - parse_iso(rep.get("claimed_at", rep["created_at"]))
+        if age < STALE_PROCESSING:
+            die(f"{a.id} is already being processed (claimed {rep.get('claimed_at')}). Use --force if it is stuck.", 2)
+    rep["status"] = "processing"
+    rep["claimed_at"] = now_iso()
+    save_report(r2, rep)
+    out(short(rep))
+
+
+def cmd_set_status(r2, a):
+    rep = load_report(r2, a.id)
+    rep["status"] = a.status
+    if a.status in ("processed", "needs_review", "error"):
+        rep["processed_at"] = now_iso()
+    if a.result is not None:
+        rep["result"] = a.result
+    save_report(r2, rep)
+    out(short(rep))
+
+
+def cmd_set_repo(r2, a):
+    rep = load_report(r2, a.id)
+    rep["repository"] = a.repo
+    save_report(r2, rep)
+    out(short(rep))
+
+
+def cmd_add_issue(r2, a):
+    rep = load_report(r2, a.id)
+    if any(i["url"] == a.url for i in rep.get("issues", [])):
+        out({**short(rep), "note": "issue is already linked: no duplicate added"})
+        return
+    issue = {"url": a.url}
+    if a.repo: issue["repo"] = a.repo
+    if a.number: issue["number"] = a.number
+    if a.relation: issue["relation"] = a.relation
+    rep.setdefault("issues", []).append(issue)
+    rep.pop("closed_at", None)  # the new issue may be open: sync-closed will set the mark again
+    save_report(r2, rep)
+    out(short(rep))
+
+
+def cmd_finish(r2, a):
+    a.status = a.status or "processed"
+    cmd_set_status(r2, a)
+
+
+ISSUE_URL = re.compile(r"github\.com/([^/\s]+/[^/\s]+)/(?:issues|pull)/(\d+)")
+
+
+def issue_ref(issue):
+    """(owner/name, number) from a linked issue record, or None."""
+    if issue.get("repo") and issue.get("number"):
+        return issue["repo"], int(issue["number"])
+    m = ISSUE_URL.search(issue.get("url", ""))
+    return (m.group(1), int(m.group(2))) if m else None
+
+
+def issue_state(ref, cache):
+    """(closed or not, when) according to GitHub."""
+    if ref not in cache:
+        repo, number = ref
+        p = subprocess.run(["gh", "issue", "view", str(number), "-R", repo, "--json", "state,closedAt"],
+                           capture_output=True, text=True)
+        if p.returncode != 0:
+            raise RuntimeError(f"{repo}#{number}: {p.stderr.strip()}")
+        data = json.loads(p.stdout)
+        cache[ref] = (data["state"] != "OPEN", data.get("closedAt"))
+    return cache[ref]
+
+
+def cmd_sync_closed(r2, a):
+    """Sets closed_at on reports whose issues are all closed, and removes it if one is reopened."""
+    reps = [load_report(r2, i) for i in a.ids] if a.ids else all_reports(r2)
+    cache, result = {}, {"closed": [], "reopened": [], "unchanged": 0, "errors": []}
+    for rep in reps:
+        issues = rep.get("issues", [])
+        if not issues:  # no issues, nothing to close
+            continue
+        try:
+            states = []
+            for issue in issues:
+                ref = issue_ref(issue)
+                if not ref:
+                    raise RuntimeError(f"cannot parse the issue number: {issue.get('url')}")
+                states.append(issue_state(ref, cache))
+        except RuntimeError as e:  # state unknown: leave the mark as it is
+            result["errors"].append({"id": rep["id"], "error": str(e)})
+            continue
+        closed_at = max(when or now_iso() for _, when in states) if all(c for c, _ in states) else None
+        if closed_at == rep.get("closed_at"):
+            result["unchanged"] += 1
+            continue
+        if not a.dry_run:
+            fresh = load_report(r2, rep["id"])  # the record may have changed while GitHub was being queried
+            if fresh.get("issues", []) != issues:
+                result["errors"].append({"id": rep["id"], "error": "the issue list changed: run again"})
+                continue
+            if closed_at:
+                fresh["closed_at"] = closed_at
+            else:
+                fresh.pop("closed_at", None)
+            save_report(r2, fresh)
+        result["closed" if closed_at else "reopened"].append(
+            {"id": rep["id"], "closed_at": closed_at, "text": rep.get("text", "")[:60]})
+    if a.dry_run:
+        result["dry_run"] = True
+    out(result)
+
+
+def cmd_apps(r2, a):
+    try:
+        out(json.loads(r2.get("config/apps.json")))
+    except RuntimeError:
+        out([])
+
+
+def cmd_publish_image(r2, a):
+    """Puts the report's images into a separate assets repository (NOT the project's code) and prints markdown for the issue.
+    Originals without marks are not published: the user may have used black to cover personal data."""
+    rep = load_report(r2, a.id)
+    names = [i["screenshot"] for i in [rep] + rep.get("extra_screenshots", [])]
+    published = []
+    for name in names:
+        ext = os.path.splitext(name)[1]
+        number = "" if not published else f"-{len(published) + 1}"
+        path = f"bug-reports/{rep['id']}/screenshot{number}{ext}"
+        api = f"repos/{a.assets_repo}/contents/{path}"
+        exists = subprocess.run(["gh", "api", f"{api}?ref={a.branch}", "-q", ".sha"], capture_output=True, text=True)
+        if exists.returncode != 0:
+            data = r2.get(f"reports/{rep['id']}/{name}")
+            body = json.dumps({"message": f"bug report {rep['id']}", "content": base64.b64encode(data).decode(),
+                               "branch": a.branch})
+            p = subprocess.run(["gh", "api", "-X", "PUT", api, "--input", "-"], input=body, capture_output=True, text=True)
+            if p.returncode != 0:
+                die("gh api: " + p.stderr.strip())
+        published.append((path, f"https://github.com/{a.assets_repo}/blob/{a.branch}/{path}?raw=true"))
+    markdown = "\n".join(f"![screenshot{'' if n == 0 else f' {n + 1}'}]({url})" for n, (_, url) in enumerate(published))
+    out({"url": published[0][1], "markdown": markdown, "path": published[0][0], "urls": [u for _, u in published]})
+
+
+def cmd_selftest(_r2, _a):
+    # Official AWS example (GET Object with Range).
+    h = sign("GET", "https://examplebucket.s3.amazonaws.com/test.txt", {"Range": "bytes=0-9"},
+             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+             "AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "us-east-1", "s3",
+             dt.datetime(2013, 5, 24, tzinfo=dt.timezone.utc))
+    ok = h["authorization"].endswith("f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41")
+    print("sigv4 ok" if ok else "sigv4 MISMATCH")
+    sys.exit(0 if ok else 1)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("list", help="list reports (pending by default)")
+    s.add_argument("--status", action="append", choices=STATUSES)
+    s.add_argument("--all", action="store_true")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_list)
+
+    s = sub.add_parser("show", help="print the report.json of a report"); s.add_argument("id"); s.set_defaults(fn=cmd_show)
+
+    s = sub.add_parser("download", help="download images and report.json"); s.add_argument("id")
+    s.add_argument("--dir"); s.set_defaults(fn=cmd_download)
+
+    s = sub.add_parser("claim", help="take it into work (status=processing)"); s.add_argument("id")
+    s.add_argument("--force", action="store_true"); s.set_defaults(fn=cmd_claim)
+
+    s = sub.add_parser("set-status", help="change the status"); s.add_argument("id")
+    s.add_argument("status", choices=STATUSES); s.add_argument("--result"); s.set_defaults(fn=cmd_set_status)
+
+    s = sub.add_parser("set-repo", help="record the chosen repository"); s.add_argument("id")
+    s.add_argument("repo"); s.set_defaults(fn=cmd_set_repo)
+
+    s = sub.add_parser("add-issue", help="link a GitHub issue (idempotent)"); s.add_argument("id")
+    s.add_argument("--url", required=True); s.add_argument("--repo"); s.add_argument("--number", type=int)
+    s.add_argument("--relation", choices=["new", "updated", "regression", "duplicate"])
+    s.set_defaults(fn=cmd_add_issue)
+
+    s = sub.add_parser("finish", help="finish processing (processed by default)"); s.add_argument("id")
+    s.add_argument("--status", choices=["processed", "needs_review", "error"])
+    s.add_argument("--result", required=True); s.set_defaults(fn=cmd_finish)
+
+    s = sub.add_parser("sync-closed", help="mark reports whose issues are all closed (closed_at)")
+    s.add_argument("ids", nargs="*", help="all reports by default"); s.add_argument("--dry-run", action="store_true")
+    s.set_defaults(fn=cmd_sync_closed)
+
+    s = sub.add_parser("apps", help="app to repository mapping"); s.set_defaults(fn=cmd_apps)
+
+    s = sub.add_parser("publish-image", help="publish images to an assets repository, return markdown")
+    s.add_argument("id"); s.add_argument("--assets-repo", required=True, help="owner/name of a private repository for images")
+    s.add_argument("--branch", default="main"); s.set_defaults(fn=cmd_publish_image)
+
+    s = sub.add_parser("selftest", help="check the SigV4 signature offline"); s.set_defaults(fn=cmd_selftest)
+
+    a = p.parse_args()
+    if a.cmd == "selftest":
+        return cmd_selftest(None, a)
+    try:
+        a.fn(R2(load_config()), a)
+    except RuntimeError as e:
+        die(str(e))
+
+
+if __name__ == "__main__":
+    main()

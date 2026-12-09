@@ -13,6 +13,7 @@ Sources/BugReportBeacon/   public API: BugReportBeacon.start(appGroup:appName:sh
 Sources/BugReportShared/   marker encoding (Marker.swift) and the App Group journal (BeaconStore.swift)
 Tests/BugReportBeaconTests marker round-trip tests
 STORAGE.md                 layout of the user's bucket and the report.json format
+tools/bugreport            Python 3 CLI (standard library only) for working with the bucket
 ```
 
 Build and test: `swift build && swift test`. On macOS the UIKit part is compiled out, so `swift test` covers only
@@ -40,6 +41,32 @@ a change breaks recognition in every installed build.
 
 Read [STORAGE.md](STORAGE.md) first. Credentials come from the user's environment; never print, log or commit them,
 and never put them into issues.
+
+## The `tools/bugreport` CLI
+
+Prefer it to a raw S3 client: it already follows the rules below. Python 3.9+, no dependencies, needs `gh` for
+GitHub commands. Credentials: environment variables `BUGREPORT_BUCKET`, `BUGREPORT_ACCESS_KEY_ID`,
+`BUGREPORT_SECRET_ACCESS_KEY` and either `BUGREPORT_ENDPOINT` (for example `https://t3.storage.dev` for Tigris) or
+`BUGREPORT_ACCOUNT_ID` (Cloudflare R2), or `~/.config/bugreport/config.json` with the same names in snake_case
+(`chmod 600`). Never print or commit them.
+
+```
+tools/bugreport list [--status S ...] [--all] [--json]    pending reports, plus processing ones stuck > 1 hour
+tools/bugreport show ID                                   full report.json
+tools/bugreport download ID [--dir DIR]                   images + report.json into a folder, prints the paths
+tools/bugreport claim ID [--force]                        status=processing (refuses if already taken)
+tools/bugreport set-repo ID owner/name                    record the repository
+tools/bugreport add-issue ID --url URL --repo owner/name --number N --relation new|updated|regression|duplicate
+tools/bugreport finish ID --result "..." [--status processed|needs_review|error]
+tools/bugreport set-status ID STATUS [--result "..."]
+tools/bugreport apps                                      config/apps.json
+tools/bugreport publish-image ID --assets-repo owner/assets [--branch main]   images to a private assets repo, prints markdown
+tools/bugreport sync-closed [ID ...] [--dry-run]          set or clear closed_at from GitHub issue states
+tools/bugreport selftest                                  offline SigV4 check
+```
+
+`publish-image` uploads only `screenshot*` files (never `original*`) to `bug-reports/<id>/` in the assets repository
+you name, on the branch you name, and prints markdown to paste into the issue. Use a private repository.
 
 Hard rules:
 - Never delete anything from the bucket. Do not make the bucket public.

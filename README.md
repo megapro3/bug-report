@@ -65,7 +65,8 @@ Nothing leaves the device through this package.
 ## Where the reports go
 
 The app stores reports in your own S3-compatible bucket. The file layout and the `report.json` format are in
-[STORAGE.md](STORAGE.md). Instructions for coding agents are in [AGENTS.md](AGENTS.md).
+[STORAGE.md](STORAGE.md). Instructions for coding agents are in [AGENTS.md](AGENTS.md), and [tools/bugreport](tools/bugreport) is a
+ready-made command line tool (Python 3, no dependencies) to list reports, claim them, link issues and set statuses.
 
 ## Requirements
 
