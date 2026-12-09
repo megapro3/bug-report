@@ -62,6 +62,11 @@ Two independent signals:
 
 Nothing leaves the device through this package.
 
+## Where the reports go
+
+The app stores reports in your own S3-compatible bucket. The file layout and the `report.json` format are in
+[STORAGE.md](STORAGE.md). Instructions for coding agents are in [AGENTS.md](AGENTS.md).
+
 ## Requirements
 
 iOS 16 or later. Swift 5.9. UIKit-based apps and SwiftUI apps.
