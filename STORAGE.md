@@ -10,7 +10,7 @@ the files in that bucket so that your own scripts or coding agents can read and 
 reports/<id>/report.json        the report; written LAST
 reports/<id>/screenshot.<ext>   first image (png, jpg)
 reports/<id>/screenshot-2.<ext> second image, then screenshot-3, ... (up to 10 images in total)
-reports/<id>/original.<ext>     same image without the user's drawing; only if the user drew on it
+reports/<id>/original.<ext>     same image without the user's drawing, only if drawn on; original-2, ... for later images
 config/apps.json                app to repository mapping, exported by the app
 ```
 
